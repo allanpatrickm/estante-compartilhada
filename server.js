@@ -13,6 +13,7 @@ const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT_DIR, 'data'));
 const UPLOADS_DIR = path.resolve(process.env.UPLOADS_DIR || path.join(ROOT_DIR, 'uploads'));
+const OBRAS_DIR = path.resolve(process.env.OBRAS_DIR || path.join(ROOT_DIR, 'obras'));
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
 // Supabase configuration (when both URL and Service Role Key are set, Supabase mode is enabled)
@@ -44,7 +45,102 @@ const ALLOWED_IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.webp']);
 const ALLOWED_VIDEO_EXT = new Set(['.mp4', '.webm']);
 
 let db = { shelves: {} };
+let staticObras = []; // items loaded from the GitHub repo's /obras folder
 let writeQueue = Promise.resolve();
+
+function formatFolderTitle(folderName) {
+  return String(folderName || '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function loadStaticObras() {
+  const loaded = [];
+  let entries;
+  try {
+    entries = await fsp.readdir(OBRAS_DIR, { withFileTypes: true });
+  } catch {
+    staticObras = [];
+    return;
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    const folderName = entry.name;
+    const folderPath = path.join(OBRAS_DIR, folderName);
+
+    let files;
+    try {
+      files = await fsp.readdir(folderPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const mediaFiles = files
+      .filter((f) => f.isFile())
+      .map((f) => f.name)
+      .filter((name) => {
+        const ext = path.extname(name).toLowerCase();
+        return ALLOWED_IMAGE_EXT.has(ext) || ALLOWED_VIDEO_EXT.has(ext);
+      })
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+
+    if (!mediaFiles.length) continue;
+
+    let meta = {};
+    try {
+      const raw = await fsp.readFile(path.join(folderPath, 'info.json'), 'utf8');
+      meta = JSON.parse(raw);
+    } catch {}
+
+    const videoFiles = mediaFiles.filter((name) => ALLOWED_VIDEO_EXT.has(path.extname(name).toLowerCase()));
+    const imageFiles = mediaFiles.filter((name) => ALLOWED_IMAGE_EXT.has(path.extname(name).toLowerCase()));
+    const isVideo = meta.type === 'video' || (imageFiles.length === 0 && videoFiles.length > 0);
+    const chosenFiles = isVideo ? videoFiles.slice(0, 1) : imageFiles;
+    if (!chosenFiles.length) continue;
+
+    let type = meta.type;
+    if (!['livro', 'hq', 'video'].includes(type)) {
+      if (isVideo) type = 'video';
+      else if (/\bhq\b|quadrinho|manga|mangá/i.test(folderName)) type = 'hq';
+      else type = 'livro';
+    }
+
+    const shelfId = sanitizeSlug(meta.shelf || 'principal') || 'principal';
+    const pages = chosenFiles.map((filename) => {
+      const ext = path.extname(filename).toLowerCase();
+      return {
+        id: `gh-${folderName}-${filename}`,
+        filename,
+        originalName: filename,
+        mime: MIME_MAP[ext] || (isVideo ? 'video/mp4' : 'image/jpeg'),
+        size: 0,
+        addedBy: meta.author || '',
+        addedAt: 0,
+        url: `/obras/${encodeURIComponent(folderName)}/${encodeURIComponent(filename)}`
+      };
+    });
+
+    loaded.push({
+      id: `gh-${sanitizeSlug(folderName) || encodeURIComponent(folderName)}`,
+      shelfId,
+      type,
+      title: String(meta.title || formatFolderTitle(folderName)).slice(0, 120),
+      author: String(meta.author || '').slice(0, 120),
+      desc: String(meta.desc || '').slice(0, 600),
+      createdBy: '',
+      createdAt: 0,
+      updatedAt: 0,
+      readonly: true,
+      source: 'github',
+      pages
+    });
+  }
+
+  loaded.sort((a, b) => a.title.localeCompare(b.title, 'pt-BR', { numeric: true }));
+  staticObras = loaded;
+}
 
 function sanitizeSlug(raw) {
   return String(raw || '')
@@ -159,6 +255,7 @@ async function ensureDirs() {
   if (USE_SUPABASE) return;
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await fsp.mkdir(UPLOADS_DIR, { recursive: true });
+  await fsp.mkdir(OBRAS_DIR, { recursive: true });
   await fsp.mkdir(PUBLIC_DIR, { recursive: true });
 }
 
@@ -190,6 +287,8 @@ async function loadDb() {
     };
     await saveDb();
   }
+
+  await loadStaticObras();
 }
 
 function saveDb() {
@@ -279,32 +378,36 @@ function pageUrlFor(shelfId, itemId, p) {
 }
 
 function publicShelfView(shelf) {
+  const fixedItems = staticObras.filter((o) => o.shelfId === shelf.id);
+  const dynamicItems = (shelf.items || []).map((item) => ({
+    id: item.id,
+    type: item.type,
+    title: item.title,
+    author: item.author || '',
+    desc: item.desc || '',
+    createdBy: item.createdBy || '',
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt || item.createdAt,
+    readonly: false,
+    pages: (item.pages || []).map((p) => ({
+      id: p.id,
+      filename: p.filename,
+      originalName: p.originalName || p.filename,
+      mime: p.mime || 'image/jpeg',
+      size: p.size || 0,
+      addedBy: p.addedBy || '',
+      addedAt: p.addedAt,
+      url: pageUrlFor(shelf.id, item.id, p)
+    }))
+  }));
+
   return {
     id: shelf.id,
     name: shelf.name,
     description: shelf.description || '',
     hasPin: Boolean(shelf.pinHash),
     createdAt: shelf.createdAt,
-    items: (shelf.items || []).map((item) => ({
-      id: item.id,
-      type: item.type,
-      title: item.title,
-      author: item.author || '',
-      desc: item.desc || '',
-      createdBy: item.createdBy || '',
-      createdAt: item.createdAt,
-      updatedAt: item.updatedAt || item.createdAt,
-      pages: (item.pages || []).map((p) => ({
-        id: p.id,
-        filename: p.filename,
-        originalName: p.originalName || p.filename,
-        mime: p.mime || 'image/jpeg',
-        size: p.size || 0,
-        addedBy: p.addedBy || '',
-        addedAt: p.addedAt,
-        url: pageUrlFor(shelf.id, item.id, p)
-      }))
-    }))
+    items: [...fixedItems, ...dynamicItems]
   };
 }
 
@@ -457,7 +560,7 @@ async function handleApi(req, res, urlObj) {
         name: s.name,
         description: s.description || '',
         hasPin: Boolean(s.pinHash),
-        itemCount: (s.items || []).length,
+        itemCount: (s.items || []).length + staticObras.filter((o) => o.shelfId === s.id).length,
         createdAt: s.createdAt
       }));
     return sendJson(res, 200, { shelves: list });
@@ -705,6 +808,30 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname.startsWith('/api/')) {
       return await handleApi(req, res, urlObj);
+    }
+
+    if (pathname.startsWith('/obras/')) {
+      const rel = pathname.slice('/obras/'.length).split('/').filter(Boolean).map(decodeURIComponent);
+      if (rel.length !== 2) {
+        res.writeHead(404);
+        return res.end('Not found');
+      }
+      const ext = path.extname(rel[1]).toLowerCase();
+      if (!ALLOWED_IMAGE_EXT.has(ext) && !ALLOWED_VIDEO_EXT.has(ext)) {
+        res.writeHead(403);
+        return res.end('Forbidden');
+      }
+      const filePath = safeJoin(OBRAS_DIR, rel[0], rel[1]);
+      if (!filePath) {
+        res.writeHead(403);
+        return res.end('Forbidden');
+      }
+      const ok = await serveFileWithRange(req, res, filePath, MIME_MAP[ext] || 'application/octet-stream', 'public, max-age=3600');
+      if (!ok) {
+        res.writeHead(404);
+        res.end('Not found');
+      }
+      return;
     }
 
     if (pathname.startsWith('/uploads/')) {

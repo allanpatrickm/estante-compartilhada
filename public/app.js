@@ -202,6 +202,10 @@ function renderGrid() {
       }
     };
 
+    const actions = o.readonly
+      ? el('div', { className: 'item-actions' }, el('span', { className: 'muted small', textContent: '📌 Salvo no GitHub' }))
+      : el('div', { className: 'item-actions' }, manageBtn, delBtn);
+
     return el(
       'div', { className: 'item' },
       cover,
@@ -209,7 +213,7 @@ function renderGrid() {
       el('p', { textContent: countText + by }),
       el('p', { textContent: o.desc }),
       el('p', { className: 'small', textContent: contribLine }),
-      el('div', { className: 'item-actions' }, manageBtn, delBtn)
+      actions
     );
   }));
 
@@ -646,7 +650,8 @@ async function openReader(o) {
   const isBook = o.type !== 'video';
   $('#nav').hidden = !isBook;
   $('#r-spread').hidden = !isBook;
-  $('#r-add').hidden = !isBook;
+  $('#r-add').hidden = !isBook || Boolean(o.readonly);
+  $('#r-manage').hidden = Boolean(o.readonly);
 
   if (!isBook) {
     pages = [];
