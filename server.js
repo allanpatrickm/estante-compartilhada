@@ -15,8 +15,14 @@ const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(ROOT_DIR, 'data'
 const UPLOADS_DIR = path.resolve(process.env.UPLOADS_DIR || path.join(ROOT_DIR, 'uploads'));
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
+// Supabase configuration (when both URL and Service Role Key are set, Supabase mode is enabled)
+const SUPABASE_URL = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_KEY = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const SUPABASE_BUCKET = String(process.env.SUPABASE_BUCKET || 'estante').trim();
+const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
+
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MB per page
-const MAX_VIDEO_BYTES = 500 * 1024 * 1024; // 500 MB per video
+const MAX_VIDEO_BYTES = USE_SUPABASE ? 50 * 1024 * 1024 : 500 * 1024 * 1024; // Supabase Free limit is 50 MB/file
 
 const MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
@@ -69,7 +75,88 @@ function hashPin(pin) {
   return crypto.createHash('sha256').update(String(pin)).digest('hex');
 }
 
+function supabaseHeaders(extra = {}) {
+  return Object.assign({
+    apikey: SUPABASE_KEY,
+    Authorization: `Bearer ${SUPABASE_KEY}`
+  }, extra);
+}
+
+function supabasePublicUrl(objectPath) {
+  const encoded = objectPath.split('/').map(encodeURIComponent).join('/');
+  return `${SUPABASE_URL}/storage/v1/object/public/${encodeURIComponent(SUPABASE_BUCKET)}/${encoded}`;
+}
+
+async function supabaseLoadState() {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/estante_state?id=eq.main&select=data`, {
+    headers: supabaseHeaders()
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Falha ao ler estado no Supabase (${res.status}): ${txt}`);
+  }
+  const rows = await res.json();
+  if (Array.isArray(rows) && rows[0] && rows[0].data && rows[0].data.shelves) {
+    return rows[0].data;
+  }
+  return null;
+}
+
+async function supabaseSaveState(state) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/estante_state?on_conflict=id`, {
+    method: 'POST',
+    headers: supabaseHeaders({
+      'Content-Type': 'application/json',
+      Prefer: 'resolution=merge-duplicates,return=minimal'
+    }),
+    body: JSON.stringify({
+      id: 'main',
+      data: state,
+      updated_at: new Date().toISOString()
+    })
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Falha ao salvar estado no Supabase (${res.status}): ${txt}`);
+  }
+}
+
+async function supabaseUploadObject(objectPath, bodyBuffer, contentType) {
+  const encoded = objectPath.split('/').map(encodeURIComponent).join('/');
+  const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${encodeURIComponent(SUPABASE_BUCKET)}/${encoded}`, {
+    method: 'POST',
+    headers: supabaseHeaders({
+      'Content-Type': contentType,
+      'x-upsert': 'true',
+      'cache-control': '31536000'
+    }),
+    body: bodyBuffer
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Falha ao enviar arquivo para o Supabase Storage (${res.status}): ${txt}`);
+  }
+}
+
+async function supabaseDeleteObjects(prefixes) {
+  const list = (prefixes || []).filter(Boolean);
+  if (!list.length) return;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/storage/v1/object/${encodeURIComponent(SUPABASE_BUCKET)}`, {
+      method: 'DELETE',
+      headers: supabaseHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ prefixes: list })
+    });
+    if (!res.ok) {
+      console.error('Aviso ao excluir no Supabase Storage:', res.status, await res.text().catch(() => ''));
+    }
+  } catch (err) {
+    console.error('Erro ao excluir no Supabase Storage:', err);
+  }
+}
+
 async function ensureDirs() {
+  if (USE_SUPABASE) return;
   await fsp.mkdir(DATA_DIR, { recursive: true });
   await fsp.mkdir(UPLOADS_DIR, { recursive: true });
   await fsp.mkdir(PUBLIC_DIR, { recursive: true });
@@ -77,14 +164,19 @@ async function ensureDirs() {
 
 async function loadDb() {
   await ensureDirs();
-  try {
-    const raw = await fsp.readFile(DB_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.shelves) {
-      db = parsed;
+  if (USE_SUPABASE) {
+    const remote = await supabaseLoadState();
+    db = remote || { shelves: {} };
+  } else {
+    try {
+      const raw = await fsp.readFile(DB_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.shelves) {
+        db = parsed;
+      }
+    } catch {
+      db = { shelves: {} };
     }
-  } catch {
-    db = { shelves: {} };
   }
 
   if (!db.shelves.principal) {
@@ -102,9 +194,13 @@ async function loadDb() {
 
 function saveDb() {
   writeQueue = writeQueue.then(async () => {
-    const tmp = DB_FILE + '.tmp';
-    await fsp.writeFile(tmp, JSON.stringify(db, null, 2), 'utf8');
-    await fsp.rename(tmp, DB_FILE);
+    if (USE_SUPABASE) {
+      await supabaseSaveState(db);
+    } else {
+      const tmp = DB_FILE + '.tmp';
+      await fsp.writeFile(tmp, JSON.stringify(db, null, 2), 'utf8');
+      await fsp.rename(tmp, DB_FILE);
+    }
   }).catch((err) => {
     console.error('Erro ao salvar banco de dados:', err);
   });
@@ -146,11 +242,40 @@ function readJsonBody(req, maxBytes = 1024 * 1024) {
   });
 }
 
+function readBinaryBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(Object.assign(new Error(`Arquivo excede o limite de ${Math.round(maxBytes / (1024 * 1024))} MB.`), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (size === 0) return reject(Object.assign(new Error('Arquivo vazio.'), { status: 400 }));
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
+
 function checkPin(shelf, req) {
   if (!shelf.pinHash) return true;
   const supplied = req.headers['x-shelf-pin'];
   if (!supplied) return false;
   return hashPin(decodeURIComponent(String(supplied))) === shelf.pinHash;
+}
+
+function pageUrlFor(shelfId, itemId, p) {
+  if (p.storagePath && USE_SUPABASE) {
+    return supabasePublicUrl(p.storagePath);
+  }
+  if (p.url) return p.url;
+  return `/uploads/${encodeURIComponent(shelfId)}/${encodeURIComponent(itemId)}/${encodeURIComponent(p.filename)}`;
 }
 
 function publicShelfView(shelf) {
@@ -177,7 +302,7 @@ function publicShelfView(shelf) {
         size: p.size || 0,
         addedBy: p.addedBy || '',
         addedAt: p.addedAt,
-        url: `/uploads/${encodeURIComponent(shelf.id)}/${encodeURIComponent(item.id)}/${encodeURIComponent(p.filename)}`
+        url: pageUrlFor(shelf.id, item.id, p)
       }))
     }))
   };
@@ -220,7 +345,7 @@ async function streamUploadToFile(req, destPath, maxBytes) {
       written += chunk.length;
       if (written > maxBytes) {
         req.pause();
-        fail(Object.assign(new Error('Arquivo excede o limite permitido.'), { status: 413 }));
+        fail(Object.assign(new Error(`Arquivo excede o limite de ${Math.round(maxBytes / (1024 * 1024))} MB.`), { status: 413 }));
         req.destroy();
         return;
       }
@@ -317,6 +442,7 @@ async function handleApi(req, res, urlObj) {
   if (method === 'GET' && parts.length === 2 && parts[1] === 'info') {
     return sendJson(res, 200, {
       ok: true,
+      storage: USE_SUPABASE ? 'supabase' : 'local',
       maxImageMb: Math.round(MAX_IMAGE_BYTES / (1024 * 1024)),
       maxVideoMb: Math.round(MAX_VIDEO_BYTES / (1024 * 1024))
     });
@@ -410,8 +536,7 @@ async function handleApi(req, res, urlObj) {
     shelf.items.unshift(item);
     await saveDb();
     const view = publicShelfView(shelf);
-    const created = view.items.find((x) => x.id === item.id);
-    return sendJson(res, 201, created);
+    return sendJson(res, 201, view.items.find((x) => x.id === item.id));
   }
 
   // Routes under /api/shelves/:shelfId/items/:itemId...
@@ -448,13 +573,18 @@ async function handleApi(req, res, urlObj) {
   // DELETE /api/shelves/:shelfId/items/:itemId
   if (method === 'DELETE' && parts.length === 5) {
     shelf.items.splice(itemIdx, 1);
-    const itemDir = safeJoin(UPLOADS_DIR, shelf.id, item.id);
-    if (itemDir) await removeDirSafe(itemDir);
+    if (USE_SUPABASE) {
+      const prefixes = (item.pages || []).map((p) => p.storagePath).filter(Boolean);
+      await supabaseDeleteObjects(prefixes);
+    } else {
+      const itemDir = safeJoin(UPLOADS_DIR, shelf.id, item.id);
+      if (itemDir) await removeDirSafe(itemDir);
+    }
     await saveDb();
     return sendJson(res, 200, { ok: true });
   }
 
-  // POST /api/shelves/:shelfId/items/:itemId/files  (raw binary body)
+  // POST /api/shelves/:shelfId/items/:itemId/files (raw binary body)
   if (method === 'POST' && parts.length === 6 && parts[5] === 'files') {
     const isVideo = item.type === 'video';
     const rawName = req.headers['x-filename'] ? decodeURIComponent(String(req.headers['x-filename'])) : (isVideo ? 'video.mp4' : 'pagina.jpg');
@@ -470,28 +600,47 @@ async function handleApi(req, res, urlObj) {
 
     const pageId = safeFileId();
     const filename = `${pageId}${ext}`;
-    const destPath = safeJoin(UPLOADS_DIR, shelf.id, item.id, filename);
-    if (!destPath) return sendJson(res, 400, { error: 'Caminho inválido.' });
+    const mime = MIME_MAP[ext] || (isVideo ? 'video/mp4' : 'image/jpeg');
+    const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    let size = 0;
+    let storagePath = null;
+    let publicUrl = null;
 
-    const size = await streamUploadToFile(req, destPath, isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES);
+    if (USE_SUPABASE) {
+      const buffer = await readBinaryBody(req, maxBytes);
+      size = buffer.length;
+      storagePath = `${shelf.id}/${item.id}/${filename}`;
+      await supabaseUploadObject(storagePath, buffer, mime);
+      publicUrl = supabasePublicUrl(storagePath);
 
-    // If video already has a file, replace it
-    if (isVideo && item.pages.length > 0) {
-      for (const old of item.pages) {
-        const oldPath = safeJoin(UPLOADS_DIR, shelf.id, item.id, old.filename);
-        if (oldPath) fs.unlink(oldPath, () => {});
+      if (isVideo && item.pages.length > 0) {
+        const oldPrefixes = item.pages.map((p) => p.storagePath).filter(Boolean);
+        await supabaseDeleteObjects(oldPrefixes);
+        item.pages = [];
       }
-      item.pages = [];
+    } else {
+      const destPath = safeJoin(UPLOADS_DIR, shelf.id, item.id, filename);
+      if (!destPath) return sendJson(res, 400, { error: 'Caminho inválido.' });
+      size = await streamUploadToFile(req, destPath, maxBytes);
+
+      if (isVideo && item.pages.length > 0) {
+        for (const old of item.pages) {
+          const oldPath = safeJoin(UPLOADS_DIR, shelf.id, item.id, old.filename);
+          if (oldPath) fs.unlink(oldPath, () => {});
+        }
+        item.pages = [];
+      }
     }
 
     const page = {
       id: pageId,
       filename,
       originalName: path.basename(rawName).slice(0, 140),
-      mime: MIME_MAP[ext] || (isVideo ? 'video/mp4' : 'image/jpeg'),
+      mime,
       size,
       addedBy,
-      addedAt: Date.now()
+      addedAt: Date.now(),
+      ...(storagePath ? { storagePath } : {})
     };
     item.pages.push(page);
     item.updatedAt = Date.now();
@@ -499,7 +648,7 @@ async function handleApi(req, res, urlObj) {
 
     return sendJson(res, 201, {
       ...page,
-      url: `/uploads/${encodeURIComponent(shelf.id)}/${encodeURIComponent(item.id)}/${encodeURIComponent(page.filename)}`
+      url: publicUrl || pageUrlFor(shelf.id, item.id, page)
     });
   }
 
@@ -531,8 +680,12 @@ async function handleApi(req, res, urlObj) {
     const pIdx = item.pages.findIndex((p) => p.id === pageId);
     if (pIdx === -1) return sendJson(res, 404, { error: 'Página não encontrada.' });
     const [removed] = item.pages.splice(pIdx, 1);
-    const filePath = safeJoin(UPLOADS_DIR, shelf.id, item.id, removed.filename);
-    if (filePath) fs.unlink(filePath, () => {});
+    if (USE_SUPABASE && removed.storagePath) {
+      await supabaseDeleteObjects([removed.storagePath]);
+    } else {
+      const filePath = safeJoin(UPLOADS_DIR, shelf.id, item.id, removed.filename);
+      if (filePath) fs.unlink(filePath, () => {});
+    }
     item.updatedAt = Date.now();
     await saveDb();
     return sendJson(res, 200, { ok: true });
@@ -547,7 +700,7 @@ const server = http.createServer(async (req, res) => {
     const pathname = urlObj.pathname;
 
     if (pathname === '/health') {
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, storage: USE_SUPABASE ? 'supabase' : 'local' });
     }
 
     if (pathname.startsWith('/api/')) {
@@ -555,6 +708,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname.startsWith('/uploads/')) {
+      if (USE_SUPABASE) {
+        res.writeHead(404);
+        return res.end('Not found');
+      }
       const rel = pathname.slice('/uploads/'.length).split('/').filter(Boolean).map(decodeURIComponent);
       if (rel.length !== 3) {
         res.writeHead(404);
@@ -601,8 +758,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-loadDb().then(() => {
-  server.listen(PORT, HOST, () => {
-    console.log(`Estante Compartilhada rodando em http://${HOST}:${PORT}`);
+loadDb()
+  .then(() => {
+    server.listen(PORT, HOST, () => {
+      console.log(`Estante Compartilhada rodando em http://${HOST}:${PORT} (storage: ${USE_SUPABASE ? 'supabase' : 'local'})`);
+    });
+  })
+  .catch((err) => {
+    console.error('Erro ao inicializar a Estante Compartilhada:', err);
+    process.exit(1);
   });
-});
