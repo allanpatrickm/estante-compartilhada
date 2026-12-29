@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Estante Compartilhada</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,700&family=Literata:wght@600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1 id="shelf-title">Nossa Estante</h1>
+    <p id="shelf-desc" class="subtitle"></p>
+  </div>
+  <div class="header-actions">
+    <button id="btn-user" type="button" title="Seu nome aparece nas obras e páginas que você enviar">👤 <span id="user-label">Definir nome</span></button>
+    <button id="btn-share" type="button">🔗 Compartilhar</button>
+    <button id="btn-shelves" type="button">📚 Estantes</button>
+    <button id="theme" type="button" aria-label="Alternar tema"></button>
+    <button id="btn-new" class="p" type="button">+ Publicar</button>
+  </div>
+</header>
+
+<main>
+  <div class="toolbar">
+    <div id="tabs" role="tablist" aria-label="Filtrar obras">
+      <button data-f="" aria-pressed="true">Tudo</button>
+      <button data-f="livro" aria-pressed="false">Livros</button>
+      <button data-f="hq" aria-pressed="false">HQs</button>
+      <button data-f="video" aria-pressed="false">Vídeos</button>
+    </div>
+    <input id="search" type="search" placeholder="Buscar título, autor ou amigo…" aria-label="Buscar obras">
+  </div>
+  <p id="msg" role="status"></p>
+  <div id="grid"></div>
+</main>
+
+<!-- Modal: Publicar nova obra -->
+<dialog id="dlg-new">
+  <form id="form-new">
+    <h2>Publicar nova obra</h2>
+    <label>Tipo
+      <select id="n-type">
+        <option value="livro">Livro (páginas em JPG/PNG/WebP)</option>
+        <option value="hq">HQ / Quadrinho (páginas em JPG/PNG/WebP)</option>
+        <option value="video">Vídeo (MP4 ou WebM)</option>
+      </select>
+    </label>
+    <label>Título
+      <input id="n-title" required maxlength="120" placeholder="Ex.: As Aventuras de ...">
+    </label>
+    <label>Autor(es) / Equipe
+      <input id="n-author" maxlength="120" placeholder="Opcional">
+    </label>
+    <label>Sinopse
+      <textarea id="n-desc" rows="3" maxlength="600" placeholder="Conte um pouco sobre a obra…"></textarea>
+    </label>
+    <label>
+      <span id="n-flabel">Páginas em JPG, PNG ou WebP (a 1ª é a capa; ordem por nome)</span>
+      <input id="n-files" type="file" accept="image/jpeg,image/png,image/webp" multiple required>
+    </label>
+    <div id="n-progress" class="progress-wrap" hidden>
+      <div class="progress-bar"><div id="n-progress-fill"></div></div>
+      <span id="n-progress-text"></span>
+    </div>
+    <p id="n-status" class="status" role="status"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close="dlg-new">Cancelar</button>
+      <button class="p" id="n-send" type="submit">Publicar</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Modal: Gerenciar / Colaborar em obra existente -->
+<dialog id="dlg-manage" class="wide">
+  <div class="manage-head">
+    <div>
+      <h2 id="m-heading">Gerenciar obra</h2>
+      <p id="m-meta" class="muted"></p>
+    </div>
+    <button type="button" data-close="dlg-manage">Fechar</button>
+  </div>
+
+  <form id="form-edit" class="edit-grid">
+    <label>Título<input id="m-title" required maxlength="120"></label>
+    <label>Autor(es)<input id="m-author" maxlength="120"></label>
+    <label id="m-type-wrap">Categoria
+      <select id="m-type">
+        <option value="livro">Livro</option>
+        <option value="hq">HQ / Quadrinho</option>
+      </select>
+    </label>
+    <label class="span-2">Sinopse<textarea id="m-desc" rows="2" maxlength="600"></textarea></label>
+    <div class="span-2 row-end">
+      <span id="m-edit-status" class="status"></span>
+      <button class="p" type="submit">Salvar dados</button>
+    </div>
+  </form>
+
+  <section id="m-pages-section">
+    <div class="section-head">
+      <h3>Páginas (<span id="m-page-count">0</span>)</h3>
+      <label class="file-btn">
+        + Adicionar páginas (JPG/PNG/WebP)
+        <input id="m-add-files" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+      </label>
+    </div>
+    <div id="m-progress" class="progress-wrap" hidden>
+      <div class="progress-bar"><div id="m-progress-fill"></div></div>
+      <span id="m-progress-text"></span>
+    </div>
+    <p class="hint">Arraste as miniaturas ou use as setas para reordenar. A primeira página é sempre a capa na estante.</p>
+    <div id="m-pages-grid" class="pages-grid"></div>
+  </section>
+
+  <section id="m-video-section" hidden>
+    <div class="section-head">
+      <h3>Arquivo de vídeo</h3>
+      <label class="file-btn">
+        Substituir vídeo (MP4/WebM)
+        <input id="m-replace-video" type="file" accept="video/mp4,video/webm" hidden>
+      </label>
+    </div>
+    <p id="m-video-info" class="muted"></p>
+  </section>
+
+  <div class="manage-footer">
+    <button id="m-delete-item" type="button" class="danger">Excluir obra</button>
+    <button id="m-open-reader" type="button" class="p">Abrir leitor</button>
+  </div>
+</dialog>
+
+<!-- Modal: Compartilhar -->
+<dialog id="dlg-share">
+  <h2>Compartilhar estante</h2>
+  <p class="muted">Envie o link abaixo para seus amigos entrarem nesta estante, lerem juntos e adicionarem páginas e vídeos.</p>
+  <label>Link desta estante
+    <div class="copy-row">
+      <input id="sh-url" readonly>
+      <button type="button" class="p" id="sh-copy">Copiar</button>
+    </div>
+  </label>
+  <p class="muted small">Código da estante: <strong id="sh-code"></strong> <span id="sh-pin-info"></span></p>
+  <div class="dialog-actions">
+    <button type="button" data-close="dlg-share">Fechar</button>
+  </div>
+</dialog>
+
+<!-- Modal: Trocar / Criar estante -->
+<dialog id="dlg-shelves">
+  <h2>Estantes</h2>
+  <div id="shelves-list" class="shelves-list"></div>
+  <hr>
+  <form id="form-shelf">
+    <h3>Criar nova estante compartilhada</h3>
+    <label>Nome da estante<input id="sf-name" required maxlength="80" placeholder="Ex.: HQs da Turma"></label>
+    <label>Descrição<input id="sf-desc" maxlength="240" placeholder="Opcional"></label>
+    <label>PIN para edição (opcional)<input id="sf-pin" maxlength="24" placeholder="Deixe em branco para acesso livre"></label>
+    <p id="sf-status" class="status" role="status"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close="dlg-shelves">Fechar</button>
+      <button class="p" type="submit">Criar estante</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Modal: Nome do colaborador -->
+<dialog id="dlg-user">
+  <form id="form-user">
+    <h2>Como seus amigos vão te chamar?</h2>
+    <p class="muted">Esse nome aparece nos livros, vídeos e páginas que você enviar para a estante.</p>
+    <label>Seu nome ou apelido
+      <input id="u-name" maxlength="60" placeholder="Ex.: Lucas">
+    </label>
+    <div class="dialog-actions">
+      <button type="button" data-close="dlg-user">Cancelar</button>
+      <button class="p" type="submit">Salvar</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Modal: PIN da estante -->
+<dialog id="dlg-pin">
+  <form id="form-pin">
+    <h2>Estante protegida por PIN</h2>
+    <p class="muted">Digite o PIN compartilhado para publicar, adicionar páginas ou editar obras nesta estante.</p>
+    <label>PIN<input id="pin-input" type="password" required autocomplete="off"></label>
+    <p id="pin-status" class="status" role="status"></p>
+    <div class="dialog-actions">
+      <button type="button" data-close="dlg-pin">Cancelar</button>
+      <button class="p" type="submit">Desbloquear</button>
+    </div>
+  </form>
+</dialog>
+
+<!-- Leitor / Player -->
+<section id="view" hidden>
+  <div id="bar">
+    <h2 id="vt"></h2>
+    <button id="r-spread" type="button" hidden>1 página</button>
+    <button id="r-add" type="button" hidden>+ Páginas</button>
+    <button id="r-manage" type="button">Gerenciar</button>
+    <button id="close" type="button">Fechar</button>
+  </div>
+  <div id="stage"></div>
+  <nav id="nav">
+    <button id="prev" type="button">Anterior</button>
+    <div class="nav-mid">
+      <span id="num"></span>
+      <span id="page-by" class="muted small"></span>
+    </div>
+    <button id="next" type="button">Próxima</button>
+  </nav>
+</section>
+
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
